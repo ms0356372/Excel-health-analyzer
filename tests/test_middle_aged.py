@@ -120,7 +120,28 @@ class MiddleAgedScoringTests(unittest.TestCase):
     def test_question4_all_answers(self):
         expected = {"沒有任何影響/我沒有任何疾病":6,"會引起一些症狀，但可以工作":5,"有時候需放慢工作節奏或改變工作方式":4,"經常需放慢工作節奏或改變工作方式":3,"因為疾病，我覺得只能做兼職的工作":2,"自己覺得完全不能工作":1}
         for answer, score in expected.items(): self.assertEqual(calculate_question4_score(answer), score)
+        self.assertEqual(calculate_question4_score("自己覺得完全不能工作"), 1)
         self.assertIsNone(calculate_question4_score(""))
+        self.assertIsNone(calculate_question4_score("答案：自己覺得完全不能工作"))
+
+    def test_normalized_disease_keywords_follow_original_punctuation_rules(self):
+        self.assertEqual(count_disease_items({
+            "3.8生殖泌尿器官疾病": "尿道感染、尿道感染、其他生殖泌尿系統疾病",
+            DISEASE_HEADERS[10]: "其他問題：糖尿病、其它內分泌或代謝疾病",
+            DISEASE_HEADERS[9]: "良性腫瘤：惡性腫瘤",
+        }), 4)
+        self.assertEqual(count_disease_items({DISEASE_HEADERS[10]: "其他問題:糖尿病"}), 1)
+        self.assertEqual(count_disease_items({DISEASE_HEADERS[3]: "反覆的呼吸道感染"}), 0)
+        self.assertIsNone(calculate_question5_score("1～9天"))
+        self.assertEqual(calculate_question5_score("請假狀況：1~9天"), 4)
+        self.assertEqual(calculate_question2_score("不好", "很不好"), 3)
+        self.assertEqual(calculate_question6_score("不確定"), 4)
+        self.assertEqual(calculate_question7_score("從不", "從不", "從不"), 1)
+
+    def test_normalized_contains_header_matches_both_sides(self):
+        headers = ["欄位：神經疾病", "備註"]
+        self.assertEqual(find_unique_header_containing(headers, "神經"), headers[0])
+        self.assertEqual(find_unique_header_containing(["欄位：神經疾病"], "神經"), "欄位：神經疾病")
 
     def test_questions5_and6(self):
         exact = {"0天":5,"1~9天":4,"10~24天":3,"25~99天":2,"100~365天":1}

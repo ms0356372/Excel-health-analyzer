@@ -69,7 +69,89 @@ class MiddleAgedExcelIntegrationTests(unittest.TestCase):
                 for cell in row:
                     self.assertEqual(cell.font.name,"標楷體"); self.assertEqual(cell.font.sz,10)
                     self.assertEqual(cell.alignment.horizontal,"center"); self.assertEqual(cell.alignment.vertical,"center")
-            self.assertTrue(any("第 2 題答案無法辨識" in message for message in logs))
+            self.assertTrue(any("第 2 題答案空白" in message for message in logs))
+
+    def test_second_header_and_partial_rows_preserve_scores_and_raw_answers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "input.xlsx"
+            missing = self._valid_answers("一般資料空白")
+            missing.update({"年齡": 41, "廠別": "\t", "部門": None, Q4: None})
+            unknown = self._valid_answers("部分答案異常")
+            unknown.update({"年齡": 42, Q4: "自己覺得完全不能工作", Q5: "敏感原始答案：1～9天"})
+            valid = self._valid_answers("正常資料")
+            valid.update({"年齡": 43, Q1: "分數:0", Q4: "自己覺得完全不能工作", Q6: "不確定"})
+            headings = [key for key in REQUIRED_HEADERS if key != "課別"] + [Q21_OUTPUT, Q22_OUTPUT, "年齡"]
+            book = Workbook()
+            book.active.append(["工作能力問卷"])
+            book.active.append([header.replace("療", "療").replace("泌", "泌") for header in headings])
+            for record in (missing, {"工號": " \t\n"}, unknown, valid):
+                book.active.append([record.get(header) for header in headings])
+            book.save(source)
+            original = source.read_bytes()
+            logs, summaries, progress = [], [], []
+            result = MiddleAgedAnalysis().run(
+                {"中高齡原稿": str(source)}, folder, logs.append,
+                lambda done, total: progress.append((done, total)), report_summary=summaries.append,
+            )
+            self.assertEqual(source.read_bytes(), original)
+            self.assertEqual(progress, [(1, 3), (2, 3), (3, 3)])
+            output = load_workbook(result, read_only=True)
+            try:
+                headers, first, second, third = list(output.active.values)
+            finally:
+                output.close()
+            self.assertEqual(headers, OUTPUT_HEADERS)
+            self.assertEqual(first[4:7], (None, None, None))
+            self.assertEqual(first[30:41], (10, 10, 7, None, 5, 7, 4, None, None, None, None))
+            self.assertEqual(second[24:26], (unknown[Q4], unknown[Q5]))
+            self.assertEqual(second[30:41], (10, 10, 7, 1, None, 7, 4, None, None, None, None))
+            self.assertEqual(third[24], valid[Q4])
+            self.assertEqual(third[26], valid[Q6])
+            self.assertEqual(third[30:38], (0, 10, 7, 1, 5, 4, 4, 31))
+            self.assertEqual((summaries[0].total, summaries[0].complete, summaries[0].general_warnings), (3, 1, 2))
+            messages = "\n".join(logs)
+            for message in (
+                "已辨識第二列為表頭", "缺少表頭「課別」", "第 3 列，廠別資料空白", "第 3 列，部門資料空白",
+                "第 3 列，第 4 題答案空白", "第 5 列，第 5 題答案無法辨識", "計算不完整筆數：2",
+            ):
+                self.assertIn(message, messages)
+            self.assertNotIn("第 4 列", messages)
+            self.assertNotIn("敏感原始答案", messages)
+
+    def test_missing_calculation_headers_only_blank_dependent_fields(self):
+        missing_cases = (
+            (Q5, 25, 34),
+            (DISEASE_HEADERS[7], 17, 32),
+            (Q21_OUTPUT, 8, 31),
+        )
+        for missing, raw_index, score_index in missing_cases:
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as folder:
+                source = Path(folder) / "input.xlsx"
+                record = self._valid_answers()
+                record["年齡"] = 50
+                headers = [h for h in (*REQUIRED_HEADERS, Q21_OUTPUT, Q22_OUTPUT, "年齡") if h != missing]
+                self._write_source(source, headers, [record])
+                logs = []
+                output = MiddleAgedAnalysis().run({"中高齡原稿": str(source)}, folder, logs.append)
+                book = load_workbook(output, read_only=True)
+                try:
+                    _, result = list(book.active.values)
+                finally:
+                    book.close()
+                expected = [10, 10, 7, 6, 5, 7, 4]
+                expected[score_index - 30] = None
+                self.assertIsNone(result[raw_index])
+                self.assertEqual(list(result[30:37]), expected)
+                self.assertEqual(result[37:], (None, None, None, None))
+                self.assertTrue(any(log.startswith("WARNING：缺少表頭") for log in logs))
+
+    def test_normalized_duplicate_headers_are_fatal(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "input.xlsx"
+            self._write_source(source, [*REQUIRED_HEADERS, "3.8生殖泌尿器官疾病", Q21_OUTPUT, Q22_OUTPUT], [])
+            with self.assertRaisesRegex(AnalysisError, "表頭重複.*3.8生殖泌尿器官疾病"):
+                MiddleAgedAnalysis().run({"中高齡原稿": str(source)}, folder)
+            self.assertEqual(list(Path(folder).glob("*.xlsx")), [source])
 
     def test_roc_dates_and_invalid_date_continue(self):
         with tempfile.TemporaryDirectory() as folder:

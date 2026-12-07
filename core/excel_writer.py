@@ -1,6 +1,8 @@
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from core.exceptions import AnalysisError
+
 
 def write_analysis_workbook(
     path: str | Path,
@@ -38,6 +40,8 @@ def write_analysis_workbook(
         for cell in row:
             cell.font = base_font
             cell.alignment = center
+            if cell.data_type == "f":
+                cell.data_type = "s"
     for start, end, color in ranges:
         fill = PatternFill("solid", fgColor=color)
         for column in range(start, end + 1):
@@ -55,6 +59,17 @@ def write_analysis_workbook(
         width = max((len(str(worksheet.cell(row, column).value or "")) for row in range(1, worksheet.max_row + 1)), default=8)
         worksheet.column_dimensions[get_column_letter(column)].width = min(max(width + 2, 10), 40)
     worksheet.freeze_panes = "A2"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    workbook.save(target)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as output:
+            try:
+                workbook.save(output)
+            except Exception:
+                output.close()
+                target.unlink(missing_ok=True)
+                raise
+    except Exception as exc:
+        raise AnalysisError(f"Excel 無法儲存：{exc}") from exc
+    finally:
+        workbook.close()
     return target

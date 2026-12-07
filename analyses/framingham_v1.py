@@ -1,13 +1,12 @@
 from __future__ import annotations
 from pathlib import Path
-from typing import Any
-from analyses.base_analysis import BaseAnalysis, LogCallback, ProgressCallback
+from analyses.base_analysis import AnalysisSummary, BaseAnalysis, LogCallback, ProgressCallback, SummaryCallback
 from core.excel_reader import read_active_sheet
 from core.excel_writer import write_analysis_workbook
 from core.exceptions import AnalysisError
 from core.models import FraminghamInput, FraminghamResult
-from core.utils import calculate_age, safe_number, unique_output_path
-from core.validator import validate_excel_input, validate_output_directory
+from core.utils import calculate_age, normalize_text, safe_number, unique_output_path
+from core.validator import validate_excel_input, validate_output_directory, warn_blank_fields, warn_missing_headers
 
 OUTPUT_HEADERS=("員工編號","員工姓名","廠區","部門","性別","年齡","收縮壓","舒張壓","膽固醇","高密度脂蛋白","抽煙","糖尿病","年齡(分數)","血壓","膽固醇","高密度脂蛋白(分數)","抽煙(分數)","糖尿病(分數)","總分","總風險機率","同年齡發生率","評估十年內風險程度","相較同年齡發生率")
 REQUIRED_HEADERS=("工號","姓名","廠別","部門","性別","*收縮壓","*舒張壓","*膽固醇","HDL-C","*抽菸","既往病史")
@@ -44,8 +43,8 @@ def calculate_hdl_score(sex:str,value:float|None)->int|None:
     if sex=="女": return None if value is None else (5 if value<35 else 2 if value<45 else 1 if value<50 else 0 if value<60 else -3)
     return None
 
-def calculate_smoking_score(smoking:str)->int|None:return 2 if smoking=="有" else 0 if smoking=="無" else None
-def calculate_diabetes_score(sex:str,diabetes:str)->int|None:return (2 if sex=="男" else 4) if diabetes=="有" and sex in ("男","女") else 0 if diabetes=="無" and sex in ("男","女") else None
+def calculate_smoking_score(smoking:str|None)->int|None:return 2 if smoking=="有" else 0 if smoking=="無" else None
+def calculate_diabetes_score(sex:str,diabetes:str|None)->int|None:return (2 if sex=="男" else 4) if diabetes=="有" and sex in ("男","女") else 0 if diabetes=="無" and sex in ("男","女") else None
 def calculate_total_score(*scores:int|None)->int|None:return None if any(x is None for x in scores) else sum(scores) # type: ignore[arg-type]
 def calculate_total_risk(sex:str,score:int|None)->str|None:
     if score is None:return None
@@ -73,31 +72,102 @@ def compare_with_age_incidence(risk:str|None,incidence:str|None)->str|None:
     a,b=parse_percentage_for_comparison(risk),parse_percentage_for_comparison(incidence)
     if a is None or b is None:return None
     return "較低" if a<b else "一樣" if a==b else "較高"
-def analyze_record(source:FraminghamInput)->FraminghamResult:
-    r=FraminghamResult(source); r.age_score=calculate_age_score(source.sex,source.age); r.blood_pressure_score=calculate_blood_pressure_score(source.sex,source.systolic_bp,source.diastolic_bp); r.cholesterol_score=calculate_cholesterol_score(source.sex,source.cholesterol); r.hdl_score=calculate_hdl_score(source.sex,source.hdl); r.smoking_score=calculate_smoking_score(source.smoking); r.diabetes_score=calculate_diabetes_score(source.sex,source.diabetes); r.total_score=calculate_total_score(r.age_score,r.blood_pressure_score,r.cholesterol_score,r.hdl_score,r.smoking_score,r.diabetes_score); r.total_risk=calculate_total_risk(source.sex,r.total_score); r.age_incidence=calculate_age_incidence(source.sex,source.age); r.risk_level=calculate_risk_level(r.total_risk); r.age_comparison=compare_with_age_incidence(r.total_risk,r.age_incidence); return r
+def analyze_record(source: FraminghamInput) -> FraminghamResult:
+    sex = normalize_text(source.sex)
+    result = FraminghamResult(source)
+    result.age_score = calculate_age_score(sex, source.age)
+    result.blood_pressure_score = calculate_blood_pressure_score(sex, source.systolic_bp, source.diastolic_bp)
+    result.cholesterol_score = calculate_cholesterol_score(sex, source.cholesterol)
+    result.hdl_score = calculate_hdl_score(sex, source.hdl)
+    result.smoking_score = calculate_smoking_score(source.smoking)
+    result.diabetes_score = calculate_diabetes_score(sex, source.diabetes)
+    result.total_score = calculate_total_score(
+        result.age_score, result.blood_pressure_score, result.cholesterol_score,
+        result.hdl_score, result.smoking_score, result.diabetes_score,
+    )
+    result.total_risk = calculate_total_risk(sex, result.total_score)
+    result.age_incidence = calculate_age_incidence(sex, source.age)
+    result.risk_level = calculate_risk_level(result.total_risk)
+    result.age_comparison = compare_with_age_incidence(result.total_risk, result.age_incidence)
+    return result
+
 
 class FraminghamV1Analysis(BaseAnalysis):
-    key="framingham_v1"; name="心血管風險(佛萊明罕第一版)"; required_templates=("總表",); required_headers=REQUIRED_HEADERS; output_headers=OUTPUT_HEADERS
-    def run(self,templates:dict[str,str],output_dir:str,log:LogCallback=lambda _:None,progress:ProgressCallback=lambda _a,_b:None)->Path:
-        path=templates.get("總表")
+    key = "framingham_v1"
+    name = "心血管風險(佛萊明罕第一版)"
+    required_templates = ("總表",)
+    required_headers = REQUIRED_HEADERS
+    output_headers = OUTPUT_HEADERS
+
+    def run(
+        self, templates: dict[str, str], output_dir: str, log: LogCallback = lambda _: None,
+        progress: ProgressCallback = lambda _a, _b: None, *,
+        report_summary: SummaryCallback = lambda _: None,
+    ) -> Path:
+        path = templates.get("總表")
         if not path:
             raise AnalysisError("沒有選擇總表。")
         source_path = validate_excel_input(path, "總表")
         output_path = validate_output_directory(output_dir)
-        headers,rows=read_active_sheet(source_path); missing=[h for h in REQUIRED_HEADERS if h not in headers]
-        if missing: raise AnalysisError("總表缺少必要表頭："+"、".join(missing))
-        if "年齡" not in headers and "出生年月" not in headers: raise AnalysisError("總表缺少「年齡」及「出生年月」，無法計算年齡。")
-        results=[]; total=len(rows); log(f"總資料筆數：{total}")
-        for index,row in enumerate(rows,2):
-            sex=row.get("性別"); age_num=safe_number(row.get("年齡")) if "年齡" in headers else None
-            age=int(age_num) if age_num is not None and 0<=age_num<=150 else calculate_age(row.get("出生年月")) if "年齡" not in headers else None
-            if age is None:log(f"第 {index} 列：年齡資料無法解析。")
-            if sex not in ("男","女"):log(f"第 {index} 列：性別資料無法辨識。")
-            nums=[safe_number(row.get(h)) for h in ("*收縮壓","*舒張壓","*膽固醇","HDL-C")]
-            for h,n in zip(("*收縮壓","*舒張壓","*膽固醇","HDL-C"),nums):
-                if n is None:log(f"第 {index} 列：{h} 資料無法轉換為數字。")
-            inp=FraminghamInput(row.get("工號"),row.get("姓名"),row.get("廠別"),row.get("部門"),sex,age,*nums,"無" if row.get("*抽菸")=="從未吸菸" else "有","有" if "糖尿病" in str(row.get("既往病史") or "") else "無")
-            result=analyze_record(inp); results.append(result)
-            if result.total_score is None:log(f"第 {index} 列：評分資料不完整，總分及依賴欄位留空。")
-            progress(len(results),total)
-        target=unique_output_path(output_path,"心血管風險_佛萊明罕第一版"); write_analysis_workbook(target,OUTPUT_HEADERS,[r.as_row() for r in results]); return target
+        headers, rows = read_active_sheet(
+            source_path, expected_headers=(*REQUIRED_HEADERS, "年齡", "出生年月"), log=log,
+        )
+        use_direct_age = "年齡" in headers
+        has_medical_history = "既往病史" in headers
+        warn_missing_headers((header for header in REQUIRED_HEADERS if header not in headers), log)
+        if not use_direct_age and "出生年月" not in headers:
+            log("WARNING：缺少表頭「年齡」及「出生年月」，年齡及其相關欄位留白。")
+
+        summary = AnalysisSummary(total=len(rows))
+        log(f"INFO：總資料筆數：{summary.total}")
+        results = []
+        demographics = ("工號", "姓名", "廠別", "部門")
+        measurements = ("*收縮壓", "*舒張壓", "*膽固醇", "HDL-C")
+        for index, row in rows:
+            summary.general_warnings += warn_blank_fields(row, index, demographics, log)
+            sex = row.get("性別")
+            if use_direct_age:
+                age_number = safe_number(row.get("年齡"))
+                age = int(age_number) if age_number is not None and 0 <= age_number <= 150 else None
+            else:
+                age = calculate_age(row.get("出生年月"))
+            if age is None:
+                log(f"WARNING：第 {index} 列，年齡資料空白或無法解析。")
+            elif age > 100:
+                log(f"WARNING：第 {index} 列，年齡超出計分範圍。")
+            if normalize_text(sex) not in ("男", "女"):
+                log(f"WARNING：第 {index} 列，性別資料空白或無法辨識。")
+
+            numbers = [safe_number(row.get(header)) for header in measurements]
+            for header, number in zip(measurements, numbers):
+                if number is None:
+                    log(f"WARNING：第 {index} 列，{header} 資料空白或無法轉換為數字。")
+
+            smoking_answer = normalize_text(row.get("*抽菸"))
+            smoking = None
+            if smoking_answer:
+                smoking = "無" if smoking_answer == normalize_text("從未吸菸") else "有"
+            else:
+                log(f"WARNING：第 {index} 列，抽菸資料空白或缺少來源欄位，抽煙分數留白。")
+
+            # A blank cell in the existing history column means no recorded
+            # diabetes. A missing column cannot establish that history.
+            diabetes = None
+            if has_medical_history:
+                history = normalize_text(row.get("既往病史"))
+                diabetes = "有" if normalize_text("糖尿病") in history else "無"
+
+            result = analyze_record(FraminghamInput(
+                *(row.get(header) for header in demographics),
+                sex, age, *numbers, smoking, diabetes,
+            ))
+            if result.total_score is None:
+                summary.incomplete += 1
+                log(f"WARNING：第 {index} 列，評分資料不完整，總分及依賴欄位留白。")
+            results.append(result.as_row())
+            progress(len(results), summary.total)
+        target = unique_output_path(output_path, "心血管風險_佛萊明罕第一版")
+        path = write_analysis_workbook(target, OUTPUT_HEADERS, results)
+        summary.log_to(log)
+        report_summary(summary)
+        return path
