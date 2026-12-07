@@ -5,7 +5,7 @@ from typing import Any
 class FraminghamInput:
     employee_id: Any; employee_name: Any; site: Any; department: Any
     sex: Any; age: int | None; systolic_bp: float | None; diastolic_bp: float | None
-    cholesterol: float | None; hdl: float | None; smoking: str; diabetes: str
+    cholesterol: float | None; hdl: float | None; smoking: str | None; diabetes: str | None
 
 @dataclass(slots=True)
 class FraminghamResult:

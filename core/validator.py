@@ -3,8 +3,27 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from tempfile import TemporaryFile
+from typing import Callable, Iterable, Mapping
 
 from core.exceptions import AnalysisError
+from core.utils import is_blank
+
+
+def warn_missing_headers(headers: Iterable[str], log: Callable[[str], None]) -> None:
+    for header in headers:
+        log(f"WARNING：缺少表頭「{header}」，相關欄位留白。")
+
+
+def warn_blank_fields(
+    row: Mapping[str, object], row_number: int, headers: Iterable[str], log: Callable[[str], None],
+) -> int:
+    count = 0
+    for header in headers:
+        if header in row and is_blank(row[header]):
+            log(f"WARNING：第 {row_number} 列，{header}資料空白。")
+            count += 1
+    return count
 
 
 def validate_excel_input(path: str | Path, template_name: str) -> Path:
@@ -25,15 +44,9 @@ def validate_output_directory(path: str | Path) -> Path:
     if not candidate.is_dir():
         raise AnalysisError("輸出資料夾不存在或不是資料夾。")
 
-    probe = candidate / ".excel_health_tool_write_test"
     try:
-        with probe.open("w", encoding="utf-8") as stream:
-            stream.write("ok")
-        probe.unlink()
+        with TemporaryFile(dir=candidate) as stream:
+            stream.write(b"ok")
     except OSError as exc:
-        try:
-            probe.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise AnalysisError(f"輸出資料夾無法寫入：{exc}") from exc
     return candidate.resolve()

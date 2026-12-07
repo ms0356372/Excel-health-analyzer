@@ -3,6 +3,7 @@ import queue,threading
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog,messagebox,ttk
+from analyses.base_analysis import AnalysisSummary
 from config.registry import registry
 from core.exceptions import AnalysisError
 TEMPLATES=("總表","肌肉骨骼原稿","過負荷原稿","中高齡原稿")
@@ -20,7 +21,7 @@ class MainWindow:
   logf=ttk.LabelFrame(outer,text="執行紀錄",padding=5);logf.pack(fill="both",expand=True);self.log=tk.Text(logf,height=14,state="disabled",wrap="word");scroll=ttk.Scrollbar(logf,command=self.log.yview);self.log.configure(yscrollcommand=scroll.set);self.log.pack(side="left",fill="both",expand=True);scroll.pack(side="right",fill="y")
  def _choose(self,name:str)->None:
   p=filedialog.askopenfilename(filetypes=[("Excel 活頁簿","*.xlsx")]);
-  if p:self.paths[name].set(p);self._log(f"已載入{name}：{Path(p).name}")
+  if p:self.paths[name].set(p);self._log(f"INFO：已載入{name}：{Path(p).name}")
  def _choose_output(self)->None:
   p=filedialog.askdirectory();
   if p:self.output.set(p)
@@ -28,23 +29,73 @@ class MainWindow:
   keys=[k for k,v in self.selected.items() if v.get()]
   if not keys:return messagebox.showwarning("提醒","請至少選擇一項分析。")
   if not self.output.get():return messagebox.showwarning("提醒","請選擇輸出資料夾。")
-  templates={k:v.get() for k,v in self.paths.items() if v.get()!="尚未選擇"};self.start.state(["disabled"]);self.progress.set(0);threading.Thread(target=self._worker,args=(keys,templates,self.output.get()),daemon=True).start()
+  templates = {key: value.get() for key, value in self.paths.items() if value.get() != "尚未選擇"}
+  self.start.state(["disabled"])
+  self.progress.set(0)
+  self.progress_text.set("0%")
+  threading.Thread(target=self._worker, args=(keys, templates, self.output.get()), daemon=True).start()
  def _worker(self,keys:list[str],templates:dict[str,str],output:str)->None:
-  errors=[]
-  for pos,key in enumerate(keys):
-   a=registry.get(key);self.events.put(("log",f"開始執行：{a.name}"))
+  errors = []
+  summaries: list[AnalysisSummary] = []
+  warnings = False
+  for position, key in enumerate(keys):
+   analysis = registry.get(key)
+   self.events.put(("log", f"INFO：開始執行：{analysis.name}"))
+   had_warning = False
+
+   def log(message: str) -> None:
+    nonlocal had_warning
+    had_warning |= message.startswith("WARNING：")
+    if not message.startswith(("INFO：", "WARNING：", "ERROR：")):
+     message = f"INFO：{message}"
+    self.events.put(("log", message))
+
+   def progress(done: int, total: int) -> None:
+    fraction = done / total if total else 1
+    self.events.put(("progress", (position + fraction) / len(keys) * 100))
+
    try:
-    path=a.run(templates,output,lambda m:self.events.put(("log",m)),lambda done,total:self.events.put(("progress",(pos+(done/total if total else 1))/len(keys)*100)));self.events.put(("log",f"輸出檔案：{path}"))
-   except AnalysisError as exc:errors.append(f"{a.name}：{exc}");self.events.put(("log",f"錯誤：{exc}"))
-   except Exception as exc:errors.append(f"{a.name}：未預期錯誤 {exc}");self.events.put(("log",f"未預期錯誤：{exc}"))
-  self.events.put(("done",errors))
+    path = analysis.run(templates, output, log, progress, report_summary=summaries.append)
+   except AnalysisError as exc:
+    errors.append(f"{analysis.name}：{exc}")
+    log(f"ERROR：{errors[-1]}")
+   except Exception as exc:
+    errors.append(f"{analysis.name}：未預期錯誤（{type(exc).__name__}）")
+    log(f"ERROR：{errors[-1]}")
+   else:
+    warnings |= had_warning
+    log(f"INFO：輸出檔案：{path}")
+   progress(1, 1)
+  self.events.put(("done", (errors, warnings, summaries)))
+
+ def _show_completion(self, errors: list[str], warnings: bool, summaries: list[AnalysisSummary]) -> None:
+  self.start.state(["!disabled"])
+  self.progress.set(100)
+  self.progress_text.set("100%")
+  sections = []
+  if summaries:
+   total = sum(summary.total for summary in summaries)
+   complete = sum(summary.complete for summary in summaries)
+   sections.append(
+    "分析完成，已輸出 Excel。\n"
+    f"總資料筆數：{total} 筆\n完整計算：{complete} 筆\n計算不完整：{total - complete} 筆"
+   )
+  if warnings:
+   sections.append("部分資料存在異常，無法計算的欄位已留白。請查看執行紀錄。")
+  if errors:
+   sections.append("以下分析無法完成：\n" + "\n".join(errors))
+   messagebox.showerror("完成（含錯誤）", "\n\n".join(sections))
+  elif warnings:
+   messagebox.showwarning("完成（含警示）", "\n\n".join(sections))
+  else:
+   messagebox.showinfo("完成", "\n\n".join(sections) or "所有分析已完成。")
  def _poll(self)->None:
   try:
    while True:
     kind,value=self.events.get_nowait()
     if kind=="log":self._log(value)
     elif kind=="progress":self.progress.set(value);self.progress_text.set(f"{value:.0f}%")
-    elif kind=="done":self.start.state(["!disabled"]);self.progress.set(100);self.progress_text.set("100%");messagebox.showerror("完成（含錯誤）","\n".join(value)) if value else messagebox.showinfo("完成","所有分析已完成。")
+    elif kind=="done":self._show_completion(*value)
   except queue.Empty:pass
   self.root.after(100,self._poll)
  def _log(self,text:str)->None:self.log.configure(state="normal");self.log.insert("end",text+"\n");self.log.see("end");self.log.configure(state="disabled")

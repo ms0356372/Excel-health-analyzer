@@ -5,12 +5,12 @@ import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from analyses.base_analysis import BaseAnalysis, LogCallback, ProgressCallback
-from core.excel_reader import read_active_sheet
+from analyses.base_analysis import AnalysisSummary, BaseAnalysis, LogCallback, ProgressCallback, SummaryCallback
+from core.excel_reader import find_unique_header_containing as find_unique_header_containing, read_active_sheet
 from core.excel_writer import write_analysis_workbook
 from core.exceptions import AnalysisError
-from core.utils import safe_number, unique_output_path
-from core.validator import validate_excel_input, validate_output_directory
+from core.utils import is_blank, normalize_text, safe_number, unique_output_path
+from core.validator import validate_excel_input, validate_output_directory, warn_blank_fields, warn_missing_headers
 
 Q1 = "1.假設您的工作能力在最好的狀況為10分，您給目前工作能力打幾分?"
 Q21_SOURCE = "2.1依您目前工作所需要的體力需求來衡量您的工作能力"
@@ -79,36 +79,9 @@ def _text(value: Any) -> str:
     return "" if value is None else str(value).strip()
 
 
-def _excel_column_name(index: int) -> str:
-    name = ""
-    while index:
-        index, remainder = divmod(index - 1, 26)
-        name = chr(65 + remainder) + name
-    return name
-
-
-def find_unique_header_containing(
-    headers: Sequence[str], keyword: str, log: LogCallback = lambda _: None,
-) -> str:
-    """Return the sole header containing keyword, never guessing duplicates."""
-    matches = [(index, header) for index, header in enumerate(headers, 1) if keyword in header]
-    if not matches:
-        raise AnalysisError(f"找不到包含「{keyword}」的表頭。")
-    if len(matches) > 1:
-        log(f"偵測到多個包含「{keyword}」的表頭：")
-        for index, header in matches:
-            log(f"{_excel_column_name(index)}欄：{header}")
-        raise AnalysisError(
-            "偵測到多個包含以下文字的表頭：\n\n"
-            f"「{keyword}」\n\n"
-            "為避免使用錯誤欄位，請確認原始 Excel 表頭。"
-        )
-    return matches[0][1]
-
-
 def calculate_roc_age(birth_date: Any, exam_date: Any) -> int | None:
     birth, exam = _text(birth_date), _text(exam_date)
-    if len(birth) < 3 or len(exam) < 3 or not birth[:3].isdigit() or not exam[:3].isdigit():
+    if len(birth) < 3 or len(exam) < 3 or not birth[:3].isdecimal() or not exam[:3].isdecimal():
         return None
     age = int(exam[:3]) - int(birth[:3])
     return age if 0 <= age <= 150 else None
@@ -125,8 +98,14 @@ def extract_question1_score(value: Any) -> int | None:
     return int(number) if number.is_integer() and 0 <= number <= 10 else None
 
 
+def _exact_score(answer: Any, scores: Mapping[str, int]) -> int | None:
+    text = normalize_text(answer)
+    return next((score for keyword, score in scores.items() if text == normalize_text(keyword)), None)
+
+
 def calculate_question2_score(answer_i: Any, answer_j: Any) -> int | None:
-    first, second = QUESTION2_SCORE_MAP.get(_text(answer_i)), QUESTION2_SCORE_MAP.get(_text(answer_j))
+    first = _exact_score(answer_i, QUESTION2_SCORE_MAP)
+    second = _exact_score(answer_j, QUESTION2_SCORE_MAP)
     return first + second if first is not None and second is not None else None
 
 
@@ -144,11 +123,14 @@ def extract_disease_matchable_segments(value: Any) -> list[str]:
 
 
 def count_disease_items(answers: Mapping[str, Any] | Sequence[Any]) -> int:
-    values = answers if isinstance(answers, Mapping) else dict(zip(DISEASE_HEADERS, answers))
+    if not isinstance(answers, Mapping):
+        answers = dict(zip(DISEASE_HEADERS, answers))
+    values = {normalize_text(header): value for header, value in answers.items()}
     count = 0
     for header, keywords in DISEASE_KEYWORDS.items():
-        segments = extract_disease_matchable_segments(values.get(header))
-        count += sum(any(keyword in segment for segment in segments) for keyword in keywords)
+        raw_segments = extract_disease_matchable_segments(values.get(normalize_text(header)))
+        segments = tuple(map(normalize_text, raw_segments))
+        count += sum(any(keyword in segment for segment in segments) for keyword in map(normalize_text, keywords))
     return count
 
 
@@ -159,20 +141,20 @@ def calculate_question3_score(disease_count: int) -> int | None:
 
 
 def calculate_question4_score(answer: Any) -> int | None:
-    return QUESTION4_SCORE_MAP.get(_text(answer))
+    return _exact_score(answer, QUESTION4_SCORE_MAP)
 
 
 def calculate_question5_score(answer: Any) -> int | None:
-    text = _text(answer)
-    return next((score for keyword, score in QUESTION5_SCORE_KEYWORDS.items() if keyword in text), None)
+    text = normalize_text(answer)
+    return next((score for keyword, score in QUESTION5_SCORE_KEYWORDS.items() if normalize_text(keyword) in text), None)
 
 
 def calculate_question6_score(answer: Any) -> int | None:
-    return QUESTION6_SCORE_MAP.get(_text(answer))
+    return _exact_score(answer, QUESTION6_SCORE_MAP)
 
 
 def calculate_question7_score(answer_ab: Any, answer_ac: Any, answer_ad: Any) -> int | None:
-    scores = [QUESTION7_RAW_SCORE_MAP.get(_text(answer)) for answer in (answer_ab, answer_ac, answer_ad)]
+    scores = [_exact_score(answer, QUESTION7_RAW_SCORE_MAP) for answer in (answer_ab, answer_ac, answer_ad)]
     if any(score is None for score in scores):
         return None
     raw_total = sum(scores)  # type: ignore[arg-type]
@@ -201,45 +183,54 @@ def calculate_work_ability_measure(total_score: int | None) -> str | None:
     return _classification(total_score, 3)
 
 
-def _log_invalid(log: LogCallback, row_number: int, question: str, value: Any) -> None:
-    log(f"第 {row_number} 列：第 {question} 題答案無法辨識：{_text(value)}")
-
-
 def _build_output_row(
     row: Mapping[str, Any], row_number: int, use_direct_age: bool,
-    question_21_header: str, question_22_header: str, log: LogCallback,
-) -> list[Any]:
+    has_disease_headers: bool, log: LogCallback,
+) -> tuple[list[Any], bool]:
     if use_direct_age:
         age_number = safe_number(row.get("年齡"))
         age = int(age_number) if age_number is not None and age_number.is_integer() and 0 <= age_number <= 150 else None
         if age is None:
-            log(f"第 {row_number} 列：年齡資料無法辨識：{_text(row.get('年齡'))}")
+            log(f"WARNING：第 {row_number} 列，年齡資料空白或無法辨識，年齡留白。")
     else:
         age = calculate_roc_age(row.get("出生日期"), row.get("體檢日期"))
         if age is None:
-            log(f"第 {row_number} 列：出生日期或體檢日期無法解析，年齡無法計算。")
+            log(f"WARNING：第 {row_number} 列，出生日期或體檢日期無法解析，年齡留白。")
 
     q1 = extract_question1_score(row.get(Q1))
-    q2 = calculate_question2_score(row.get(question_21_header), row.get(question_22_header))
+    q2 = calculate_question2_score(row.get(Q21_SOURCE), row.get(Q22_SOURCE))
     disease_answers = {header: row.get(header) for header in DISEASE_HEADERS}
-    q3 = calculate_question3_score(count_disease_items(disease_answers))
+    q3 = calculate_question3_score(count_disease_items(disease_answers)) if has_disease_headers else None
     q4 = calculate_question4_score(row.get(Q4))
     q5 = calculate_question5_score(row.get(Q5))
     q6 = calculate_question6_score(row.get(Q6))
     q7 = calculate_question7_score(row.get(Q71), row.get(Q72), row.get(Q73))
-    for question, score, value in (("1", q1, row.get(Q1)), ("2", q2, f"{_text(row.get(question_21_header))} / {_text(row.get(question_22_header))}"), ("4", q4, row.get(Q4)), ("5", q5, row.get(Q5)), ("6", q6, row.get(Q6)), ("7", q7, f"{_text(row.get(Q71))} / {_text(row.get(Q72))} / {_text(row.get(Q73))}")):
+    checks = (
+        (1, q1, "AE", (Q1,)),
+        (2, q2, "AF", (Q21_SOURCE, Q22_SOURCE)),
+        (4, q4, "AH", (Q4,)),
+        (5, q5, "AI", (Q5,)),
+        (6, q6, "AJ", (Q6,)),
+        (7, q7, "AK", (Q71, Q72, Q73)),
+    )
+    for question, score, column, inputs in checks:
         if score is None:
-            _log_invalid(log, row_number, question, value)
+            reason = "空白或缺少來源欄位" if any(is_blank(row.get(field)) for field in inputs) else "無法辨識"
+            log(f"WARNING：第 {row_number} 列，第 {question} 題答案{reason}，{column} 分數留白。")
+    if q3 is None:
+        log(f"WARNING：第 {row_number} 列，缺少疾病來源表頭，AG 分數留白。")
     total = calculate_total_score(q1, q2, q3, q4, q5, q6, q7)
     if total is None:
-        log(f"第 {row_number} 列：評分資料不完整，總分及分級欄位留空。")
+        log(f"WARNING：第 {row_number} 列，評分資料不完整，總分及分級欄位留白。")
     raw = [row.get(key) for key in ("工號", "姓名", "性別")]
     raw += [age]
     raw += [row.get(key) for key in ("廠別", "部門", "課別")]
-    raw += [q1, row.get(question_21_header), row.get(question_22_header)]
+    raw += [q1, row.get(Q21_SOURCE), row.get(Q22_SOURCE)]
     raw += [row.get(header) for header in DISEASE_HEADERS]
     raw += [row.get(key) for key in (Q4, Q5, Q6, Q71, Q72, Q73)]
-    return raw + [q1, q2, q3, q4, q5, q6, q7, total, calculate_work_ability_level(total), calculate_work_ability_meaning(total), calculate_work_ability_measure(total)]
+    scores = [q1, q2, q3, q4, q5, q6, q7, total]
+    classification = [calculate_work_ability_level(total), calculate_work_ability_meaning(total), calculate_work_ability_measure(total)]
+    return raw + scores + classification, age is not None and total is not None
 
 
 class MiddleAgedAnalysis(BaseAnalysis):
@@ -249,30 +240,42 @@ class MiddleAgedAnalysis(BaseAnalysis):
     required_headers = REQUIRED_HEADERS
     output_headers = OUTPUT_HEADERS
 
-    def run(self, templates: dict[str, str], output_dir: str, log: LogCallback = lambda _: None, progress: ProgressCallback = lambda _a, _b: None) -> Path:
+    def run(
+        self, templates: dict[str, str], output_dir: str, log: LogCallback = lambda _: None,
+        progress: ProgressCallback = lambda _a, _b: None, *,
+        report_summary: SummaryCallback = lambda _: None,
+    ) -> Path:
         source = templates.get("中高齡原稿")
         if not source:
             raise AnalysisError("尚未匯入「中高齡原稿」，無法執行中高齡分析。")
         source_path = validate_excel_input(source, "中高齡原稿")
         output_path = validate_output_directory(output_dir)
-        headers, rows = read_active_sheet(source_path)
-        question_21_header = find_unique_header_containing(headers, Q21_SOURCE, log)
-        question_22_header = find_unique_header_containing(headers, Q22_SOURCE, log)
-        missing = [header for header in REQUIRED_HEADERS if header not in headers]
-        if "年齡" not in headers:
-            missing.extend(header for header in ("出生日期", "體檢日期") if header not in headers)
-        if missing:
-            raise AnalysisError("缺少表頭：\n" + "\n".join(missing))
-        log(f"總資料筆數：{len(rows)}")
+        questions = (Q21_SOURCE, Q22_SOURCE)
+        date_headers = ("出生日期", "體檢日期")
+        headers, rows = read_active_sheet(
+            source_path, expected_headers=(*REQUIRED_HEADERS, "年齡", *date_headers),
+            containing_headers=questions, log=log,
+        )
+        use_direct_age = "年齡" in headers
+        has_disease_headers = headers.issuperset(DISEASE_HEADERS)
+        expected = (*REQUIRED_HEADERS, *questions, *(() if use_direct_age else date_headers))
+        warn_missing_headers((header for header in expected if header not in headers), log)
+        summary = AnalysisSummary(total=len(rows))
+        log(f"INFO：總資料筆數：{summary.total}")
         output_rows = []
-        for row_number, row in enumerate(rows, 2):
-            output_rows.append(_build_output_row(
-                row, row_number, "年齡" in headers,
-                question_21_header, question_22_header, log,
-            ))
-            progress(len(output_rows), len(rows))
+        for row_number, row in rows:
+            summary.general_warnings += warn_blank_fields(
+                row, row_number, ("工號", "姓名", "性別", "廠別", "部門", "課別"), log,
+            )
+            result, complete = _build_output_row(row, row_number, use_direct_age, has_disease_headers, log)
+            output_rows.append(result)
+            summary.incomplete += not complete
+            progress(len(output_rows), summary.total)
         target = unique_output_path(output_path, "中高齡")
-        return write_analysis_workbook(
+        path = write_analysis_workbook(
             target, OUTPUT_HEADERS, output_rows,
             header_fill_ranges=((1, 30, "F2F2F2"), (31, 37, "E2EFDA"), (38, 41, "D9E1F2")),
         )
+        summary.log_to(log)
+        report_summary(summary)
+        return path
