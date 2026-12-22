@@ -6,6 +6,7 @@ from typing import Callable, Mapping, Sequence
 
 from analyses import framingham_v1 as heart
 from analyses import middle_aged as ability
+from analyses.interview_scoring import CARDIO_POINTS, MEASURES, RECOMMENDATIONS, WORKLOAD_POINTS, evaluate_interview
 from analyses.overload_scoring import FREQUENCY, REVERSE, SEVERITY
 
 NOT_CONFIGURED = "此分析尚未設定計算規則"
@@ -143,8 +144,40 @@ def _framingham() -> Guide:
     )
 
 
+def _interview() -> Guide:
+    matrix = []
+    for load in WORKLOAD_POINTS:
+        cells = []
+        for risk in (*CARDIO_POINTS, "NA"):
+            result = evaluate_interview(load, risk, matched=True)
+            cells.append(f"{risk} → {result.level} {result.recommendation}")
+        matrix.append(load + "\n" + "　｜　".join(cells))
+    measures = "\n".join(
+        f"{level}　{RECOMMENDATIONS[level]}　{measure}" for level, measure in enumerate(MEASURES)
+    )
+    return Guide(
+        important=(
+            "心血管風險 NA 在面談中暫以 0 分計算，F 保留 NA 並彙整警示。NA 不代表已評估為低度。"
+            "缺少工作負荷或配對失敗時無法計算面談結果。"
+        ),
+        method=(
+            "以總表為主名冊，工號在兩份原稿各出現一次才配對。姓名或身分證號明確衝突時請人工核對。\n"
+            "個人與工作平均先無條件捨去小數再分級。每次重讀月加班工時，保留小數，缺欄或空白採 0 小時。\n"
+            f"工作負荷　{_pairs(WORKLOAD_POINTS)}。心血管風險　{_pairs(CARDIO_POINTS)}（極高併 2 分）。\n"
+            "兩項相加得風險等級。0、1 不需面談，2 建議面談，3、4 需要面談。"
+        ),
+        notes=(
+            "NA 暫計 0 為本報表的例外規則，實際風險可能較高。面談報表供篩檢參考，"
+            "不自動作成人事或適工決定，個別適工判斷由專業人員評估。"
+        ),
+        details="分級矩陣（NA 欄採本報表暫計規則）\n" + "\n\n".join(matrix)
+                + "\n\n健康管理措施\n" + measures,
+    )
+
+
 GUIDES = {
     "overload": _overload,
+    "interview_recommendation": _interview,
     "middle_aged": _middle_aged,
     "framingham_v1": _framingham,
 }

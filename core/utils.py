@@ -39,3 +39,18 @@ def unique_output_path(folder: str | Path, stem: str) -> Path:
     while path.exists():
         path = folder / f"{stem}_{stamp}_{counter}.xlsx"; counter += 1
     return path
+
+
+def row_ranges(numbers: list[int]) -> str:
+    """Compact consecutive source row numbers without hiding blank-row gaps."""
+    if not numbers:
+        return ""
+    ranges = []
+    start = end = numbers[0]
+    for number in numbers[1:]:
+        if number != end + 1:
+            ranges.append(str(start) if start == end else f"{start}～{end}")
+            start = number
+        end = number
+    ranges.append(str(start) if start == end else f"{start}～{end}")
+    return "、".join(ranges)
