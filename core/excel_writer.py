@@ -1,7 +1,10 @@
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
 
 from core.exceptions import AnalysisError
+
+if TYPE_CHECKING:
+    from openpyxl.worksheet.worksheet import Worksheet
 
 
 def write_analysis_workbook(
@@ -9,13 +12,51 @@ def write_analysis_workbook(
     headers: Sequence[str],
     rows: Iterable[Sequence[Any]],
     header_fill_ranges: Sequence[tuple[int, int, str]] | None = None,
+    *, style_sheet: Callable[["Worksheet"], None] | None = None,
 ) -> Path:
     """Write a consistently styled analysis workbook.
 
     ``header_fill_ranges`` contains inclusive, one-based column ranges.  The
-    default preserves the original Framingham output styling.
+    default preserves the original Framingham output styling. A custom
+    style_sheet replaces the default layout, keeping the same safe export.
     """
     from openpyxl import Workbook
+
+    target = Path(path)
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "分析結果"
+    worksheet.append(list(headers))
+    for row in rows:
+        worksheet.append(list(row))
+    for row in worksheet.iter_rows():
+        for cell in row:
+            if cell.data_type == "f":
+                cell.data_type = "s"
+    if style_sheet is None:
+        _style_default(worksheet, headers, header_fill_ranges)
+    else:
+        style_sheet(worksheet)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as output:
+            try:
+                workbook.save(output)
+            except Exception:
+                output.close()
+                target.unlink(missing_ok=True)
+                raise
+    except Exception as exc:
+        raise AnalysisError(f"Excel 無法儲存：{exc}") from exc
+    finally:
+        workbook.close()
+    return target
+
+
+def _style_default(
+    worksheet: "Worksheet", headers: Sequence[str],
+    header_fill_ranges: Sequence[tuple[int, int, str]] | None,
+) -> None:
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 
@@ -29,19 +70,10 @@ def write_analysis_workbook(
     }
     higher_fill = PatternFill("solid", fgColor="FFFF00")
 
-    target = Path(path)
-    workbook = Workbook()
-    worksheet = workbook.active
-    worksheet.title = "分析結果"
-    worksheet.append(list(headers))
-    for row in rows:
-        worksheet.append(list(row))
     for row in worksheet.iter_rows():
         for cell in row:
             cell.font = base_font
             cell.alignment = center
-            if cell.data_type == "f":
-                cell.data_type = "s"
     for start, end, color in ranges:
         fill = PatternFill("solid", fgColor=color)
         for column in range(start, end + 1):
@@ -59,17 +91,3 @@ def write_analysis_workbook(
         width = max((len(str(worksheet.cell(row, column).value or "")) for row in range(1, worksheet.max_row + 1)), default=8)
         worksheet.column_dimensions[get_column_letter(column)].width = min(max(width + 2, 10), 40)
     worksheet.freeze_panes = "A2"
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("xb") as output:
-            try:
-                workbook.save(output)
-            except Exception:
-                output.close()
-                target.unlink(missing_ok=True)
-                raise
-    except Exception as exc:
-        raise AnalysisError(f"Excel 無法儲存：{exc}") from exc
-    finally:
-        workbook.close()
-    return target

@@ -6,6 +6,9 @@ from typing import Any, Callable, Sequence
 from core.exceptions import AnalysisError
 from core.utils import is_blank, normalize_text
 
+# Distinguish an unevaluated formula from an empty cell when defaults depend on it.
+UNCACHED_FORMULA = object()
+
 
 def find_unique_header_containing(
     headers: Sequence[str], keyword: str, log: Callable[[str], None] = lambda _: None,
@@ -39,8 +42,14 @@ def read_active_sheet(
     path: str | Path, sheet_name: str | None = None, *,
     expected_headers: Sequence[str], containing_headers: Sequence[str] = (),
     log: Callable[[str], None] = lambda _: None,
+    inspect_headers: Callable[[str, Sequence[str]], None] | None = None,
+    check_formulas: bool = False,
 ) -> tuple[set[str], list[tuple[int, dict[str, Any]]]]:
-    """Read the first recognizable header and keep data at its original row numbers."""
+    """Read the first recognizable header and keep original row numbers.
+
+    With check_formulas, missing formula results are UNCACHED_FORMULA instead
+    of None. Only opt in if the caller handles the marker before exporting.
+    """
     from openpyxl import load_workbook
 
     try:
@@ -50,6 +59,7 @@ def read_active_sheet(
 
     exact = {normalize_text(header): header for header in expected_headers}
     keywords = tuple(map(normalize_text, containing_headers))
+    formula_book = None
     try:
         sheet = workbook[sheet_name] if sheet_name else workbook.active
         values = sheet.iter_rows(values_only=True)
@@ -67,8 +77,15 @@ def read_active_sheet(
         else:
             raise AnalysisError("第一列及第二列皆無法可靠辨識為表頭。")
 
+        if inspect_headers:
+            inspect_headers(sheet.title, headers)
         duplicates = [header for header, count in Counter(nonempty).items() if count > 1]
         if duplicates:
+            from openpyxl.utils import get_column_letter
+
+            for index, header in enumerate(headers, 1):
+                if header in duplicates:
+                    log(f"ERROR：{get_column_letter(index)}欄：{header}")
             raise AnalysisError("表頭重複：" + "、".join(duplicates))
 
         columns = {index: exact[header] for index, header in enumerate(headers) if header in exact}
@@ -82,8 +99,17 @@ def read_active_sheet(
             columns[index] = keyword
 
         log(f"INFO：已辨識第{'一' if row_number == 1 else '二'}列為表頭。")
+        if check_formulas:
+            formula_book = load_workbook(path, read_only=True, data_only=False)
+            formulas = formula_book[sheet.title].iter_rows(min_row=row_number + 1)
         rows = []
         for index, source_row in enumerate(values, row_number + 1):
+            if check_formulas:
+                # Read in lockstep, including rows containing only uncached formulas.
+                source_row = tuple(
+                    UNCACHED_FORMULA if cell.data_type == "f" and is_blank(value) else value
+                    for cell, value in zip(next(formulas), source_row, strict=True)
+                )
             if all(map(is_blank, source_row)):
                 continue
             row = dict.fromkeys(columns.values())
@@ -97,4 +123,6 @@ def read_active_sheet(
     except Exception as exc:
         raise AnalysisError(f"Excel 無法讀取：{exc}") from exc
     finally:
+        if formula_book is not None:
+            formula_book.close()
         workbook.close()

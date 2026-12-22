@@ -15,12 +15,18 @@ class AnalysisSummary:
     def complete(self) -> int:
         return self.total - self.incomplete
 
+    @property
+    def details(self) -> tuple[str, ...]:
+        return ()
+
     def log_to(self, log: LogCallback) -> None:
         log("INFO：分析完成。")
         log(f"INFO：總資料筆數：{self.total}")
         log(f"INFO：完整計算筆數：{self.complete}")
         log(f"INFO：計算不完整筆數：{self.incomplete}")
         log(f"INFO：一般資料警示：{self.general_warnings}")
+        for line in self.details:
+            log(f"INFO：{line}")
 
 
 SummaryCallback = Callable[[AnalysisSummary], None]
