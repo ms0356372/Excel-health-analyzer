@@ -1,5 +1,6 @@
 from __future__ import annotations
 from pathlib import Path
+from typing import Any, Mapping
 from analyses.base_analysis import AnalysisSummary, BaseAnalysis, LogCallback, ProgressCallback, SummaryCallback
 from core.excel_reader import read_active_sheet
 from core.excel_writer import write_analysis_workbook
@@ -92,6 +93,64 @@ def analyze_record(source: FraminghamInput) -> FraminghamResult:
     return result
 
 
+DEMOGRAPHICS = ("工號", "姓名", "廠別", "部門")
+MEASUREMENTS = ("*收縮壓", "*舒張壓", "*膽固醇", "HDL-C")
+
+
+def read_master(
+    source_path: Path, log: LogCallback, *, extra_headers: tuple[str, ...] = (),
+) -> tuple[set[str], list[tuple[int, dict[str, Any]]]]:
+    headers, rows = read_active_sheet(
+        source_path, expected_headers=(*REQUIRED_HEADERS, "年齡", "出生年月", *extra_headers),
+        log=log,
+    )
+    use_direct_age = "年齡" in headers
+    warn_missing_headers((header for header in REQUIRED_HEADERS if header not in headers), log)
+    if not use_direct_age and "出生年月" not in headers:
+        log("WARNING：缺少表頭「年齡」及「出生年月」，年齡及其相關欄位留白。")
+    return headers, rows
+
+
+def analyze_master_row(index: int, row: Mapping[str, Any], log: LogCallback) -> FraminghamResult:
+    """Each reader row contains every matched header, even for blank cells."""
+    sex = row.get("性別")
+    if "年齡" in row:
+        age_number = safe_number(row.get("年齡"))
+        age = int(age_number) if age_number is not None and 0 <= age_number <= 150 else None
+    else:
+        age = calculate_age(row.get("出生年月"))
+    if age is None:
+        log(f"WARNING：第 {index} 列，年齡資料空白或無法解析。")
+    elif age > 100:
+        log(f"WARNING：第 {index} 列，年齡超出計分範圍。")
+    if normalize_text(sex) not in ("男", "女"):
+        log(f"WARNING：第 {index} 列，性別資料空白或無法辨識。")
+
+    numbers = [safe_number(row.get(header)) for header in MEASUREMENTS]
+    for header, number in zip(MEASUREMENTS, numbers):
+        if number is None:
+            log(f"WARNING：第 {index} 列，{header} 資料空白或無法轉換為數字。")
+
+    smoking_answer = normalize_text(row.get("*抽菸"))
+    smoking = None
+    if smoking_answer:
+        smoking = "無" if smoking_answer == normalize_text("從未吸菸") else "有"
+    else:
+        log(f"WARNING：第 {index} 列，抽菸資料空白或缺少來源欄位，抽煙分數留白。")
+
+    # A blank cell in the existing history column means no recorded
+    # diabetes. A missing column cannot establish that history.
+    diabetes = None
+    if "既往病史" in row:
+        history = normalize_text(row.get("既往病史"))
+        diabetes = "有" if normalize_text("糖尿病") in history else "無"
+
+    return analyze_record(FraminghamInput(
+        *(row.get(header) for header in DEMOGRAPHICS),
+        sex, age, *numbers, smoking, diabetes,
+    ))
+
+
 class FraminghamV1Analysis(BaseAnalysis):
     key = "framingham_v1"
     name = "心血管風險(佛萊明罕第一版)"
@@ -109,58 +168,13 @@ class FraminghamV1Analysis(BaseAnalysis):
             raise AnalysisError("沒有選擇總表。")
         source_path = validate_excel_input(path, "總表")
         output_path = validate_output_directory(output_dir)
-        headers, rows = read_active_sheet(
-            source_path, expected_headers=(*REQUIRED_HEADERS, "年齡", "出生年月"), log=log,
-        )
-        use_direct_age = "年齡" in headers
-        has_medical_history = "既往病史" in headers
-        warn_missing_headers((header for header in REQUIRED_HEADERS if header not in headers), log)
-        if not use_direct_age and "出生年月" not in headers:
-            log("WARNING：缺少表頭「年齡」及「出生年月」，年齡及其相關欄位留白。")
-
+        _, rows = read_master(source_path, log)
         summary = AnalysisSummary(total=len(rows))
         log(f"INFO：總資料筆數：{summary.total}")
         results = []
-        demographics = ("工號", "姓名", "廠別", "部門")
-        measurements = ("*收縮壓", "*舒張壓", "*膽固醇", "HDL-C")
         for index, row in rows:
-            summary.general_warnings += warn_blank_fields(row, index, demographics, log)
-            sex = row.get("性別")
-            if use_direct_age:
-                age_number = safe_number(row.get("年齡"))
-                age = int(age_number) if age_number is not None and 0 <= age_number <= 150 else None
-            else:
-                age = calculate_age(row.get("出生年月"))
-            if age is None:
-                log(f"WARNING：第 {index} 列，年齡資料空白或無法解析。")
-            elif age > 100:
-                log(f"WARNING：第 {index} 列，年齡超出計分範圍。")
-            if normalize_text(sex) not in ("男", "女"):
-                log(f"WARNING：第 {index} 列，性別資料空白或無法辨識。")
-
-            numbers = [safe_number(row.get(header)) for header in measurements]
-            for header, number in zip(measurements, numbers):
-                if number is None:
-                    log(f"WARNING：第 {index} 列，{header} 資料空白或無法轉換為數字。")
-
-            smoking_answer = normalize_text(row.get("*抽菸"))
-            smoking = None
-            if smoking_answer:
-                smoking = "無" if smoking_answer == normalize_text("從未吸菸") else "有"
-            else:
-                log(f"WARNING：第 {index} 列，抽菸資料空白或缺少來源欄位，抽煙分數留白。")
-
-            # A blank cell in the existing history column means no recorded
-            # diabetes. A missing column cannot establish that history.
-            diabetes = None
-            if has_medical_history:
-                history = normalize_text(row.get("既往病史"))
-                diabetes = "有" if normalize_text("糖尿病") in history else "無"
-
-            result = analyze_record(FraminghamInput(
-                *(row.get(header) for header in demographics),
-                sex, age, *numbers, smoking, diabetes,
-            ))
+            summary.general_warnings += warn_blank_fields(row, index, DEMOGRAPHICS, log)
+            result = analyze_master_row(index, row, log)
             if result.total_score is None:
                 summary.incomplete += 1
                 log(f"WARNING：第 {index} 列，評分資料不完整，總分及依賴欄位留白。")

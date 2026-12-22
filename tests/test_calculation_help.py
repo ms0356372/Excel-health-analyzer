@@ -1,5 +1,6 @@
 import queue
 import tempfile
+import threading
 import time
 import tkinter as tk
 import unittest
@@ -22,7 +23,17 @@ class CalculationHelpTests(unittest.TestCase):
         self.assertEqual(initial_key(["middle_aged"]), "middle_aged")
         self.assertEqual(initial_key(["musculoskeletal", "overload", "middle_aged"]), "overload")
         self.assertEqual(initial_key(["framingham_v1", "middle_aged"]), "framingham_v1")
-        self.assertEqual(set(GUIDES), {"overload", "middle_aged", "framingham_v1"})
+        self.assertEqual(set(GUIDES), {"overload", "middle_aged", "framingham_v1", "interview_recommendation"})
+
+    def test_interview_help(self):
+        guide = GUIDES["interview_recommendation"]()
+        for phrase in ("NA 在面談中暫以 0 分計算", "F 保留 NA", "NA 不代表已評估為低度", "配對失敗"):
+            self.assertIn(phrase, guide.important)
+        for phrase in ("總表為主名冊", "各出現一次", "無條件捨去", "保留小數", "0 小時", "極高併 2 分"):
+            self.assertIn(phrase, guide.method)
+        self.assertIn("不自動作成人事或適工決定", guide.notes)
+        for phrase in ("極高 → 4 需要面談", "NA → 2 建議面談", "至少每1至3個月追蹤一次。"):
+            self.assertIn(phrase, guide.details)
 
     def test_overload_summary_and_scores(self):
         guide = GUIDES["overload"]()
@@ -204,3 +215,61 @@ class HelpWindowTests(unittest.TestCase):
                 app.output.set("")
                 app.selected["overload"].set(False)
                 app.progress.set(0)
+
+    def test_interview_alone_warns_once_on_gui_thread_after_saving(self):
+        app = self.app
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            for name, columns, data in (
+                ("總表", ["工號", "姓名", "廠別", "部門"], ["T", "合成", "甲", "乙"]),
+                ("過負荷原稿", ["工號", "姓名", *QUESTIONS],
+                 ["T", "合成", *(["有時候"] * 6 + ["有一些"] * 3 + ["有時候"] * 4 + ["否"] * 6)]),
+            ):
+                wb = Workbook()
+                wb.active.append(columns)
+                wb.active.append(data)
+                path = base / f"{name}.xlsx"
+                wb.save(path)
+                wb.close()
+                app.paths[name].set(str(path))
+            app.output.set(folder)
+            app.selected["interview_recommendation"].set(True)
+            warnings = []
+
+            def on_warning(title, message):
+                warnings.append((threading.current_thread(), message, list(base.glob("面談建議_*.xlsx"))))
+
+            try:
+                app.help_button.invoke()
+                self.root.update()
+                window = app.help_window
+                self.assertEqual(window.selector.get(), "面談建議")
+                self.assertIn("總表、過負荷原稿", window.content.get("1.0", "end"))
+                window.toggle.invoke()
+                self.assertIn("需工作限制，至少每1至3個月追蹤一次。", window.content.get("1.0", "end"))
+                window.destroy()
+                with patch("gui.main_window.messagebox") as dialogs:
+                    dialogs.showwarning.side_effect = on_warning
+                    app.start.invoke()
+                    deadline = time.monotonic() + 10
+                    while not dialogs.mock_calls and time.monotonic() < deadline:
+                        self.root.update()
+                        time.sleep(0.01)
+                    self.assertEqual(len(dialogs.mock_calls), 1)
+                (thread, message, files), = warnings
+                self.assertIs(thread, threading.main_thread())
+                self.assertEqual(message.count("心血管風險為 NA 共 1 筆，其中 1 筆"), 1)
+                self.assertEqual(len(list(base.glob("*.xlsx"))), 3)
+                output, = files
+                book = load_workbook(output)
+                self.assertEqual([c.value for c in book.active[3][4:8]], ["中負荷", "NA", "1", "不需面談"])
+                book.close()
+                self.assertEqual(app.progress.get(), 100)
+                self.assertNotIn("disabled", app.start.state())
+            finally:
+                for name in ("總表", "過負荷原稿"):
+                    app.paths[name].set("尚未選擇")
+                app.output.set("")
+                app.selected["interview_recommendation"].set(False)
+                app.progress.set(0)
+                app.progress_text.set("0%")

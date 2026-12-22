@@ -15,7 +15,7 @@ from analyses.overload_scoring import Overtime, QUESTIONS, Questionnaire, classi
 from core.excel_reader import UNCACHED_FORMULA, read_active_sheet
 from core.excel_writer import write_analysis_workbook
 from core.exceptions import AnalysisError
-from core.utils import is_blank, unique_output_path
+from core.utils import is_blank, row_ranges, unique_output_path
 from core.validator import validate_excel_input, validate_output_directory, warn_missing_headers
 
 BASIC_HEADERS = ("工號", "身分證號", "姓名", "廠別", "部門", "課別", "輪班別", "性別", "填寫時間")
@@ -118,6 +118,36 @@ class SourceColumns:
         return Overtime(0, "缺欄補 0")
 
 
+def read_workload(
+    path: Path, log: LogCallback,
+) -> tuple[SourceColumns, set[str], list[tuple[int, dict[str, Any]]]]:
+    columns = SourceColumns(log)
+    headers, rows = read_active_sheet(
+        path, expected_headers=(*BASIC_HEADERS, *OVERTIME_HEADERS),
+        containing_headers=QUESTIONS, log=log, inspect_headers=columns.inspect, check_formulas=True,
+    )
+    if not columns.overtime and not columns.uncertain:
+        log(f"INFO：原稿無月加班工時欄，依院內模板缺欄補 0 共 {len(rows)} 筆，並非已確認零加班。")
+    return columns, headers, rows
+
+
+@dataclass(frozen=True)
+class WorkloadResult:
+    questionnaire: Questionnaire
+    overtime: Overtime
+    levels: tuple[str | None, str | None, str | None, str | None, str | None]
+
+    @property
+    def overall(self) -> str | None:
+        return self.levels[-1]
+
+
+def analyze_workload_row(row: Mapping[str, Any], columns: SourceColumns) -> WorkloadResult:
+    q = score_questionnaire(row)
+    overtime = columns.read_hours(row)
+    return WorkloadResult(q, overtime, classify(q.personal, q.work, q.patterns, overtime.hours))
+
+
 def _raw(value: Any) -> Any:
     return None if value is UNCACHED_FORMULA else value
 
@@ -126,14 +156,15 @@ def _text(value: Any) -> str | None:
     return None if is_blank(_raw(value)) else str(value)
 
 
-def build_output_row(row: Mapping[str, Any], q: Questionnaire, hours: float | None) -> list[Any]:
+def build_output_row(row: Mapping[str, Any], workload: WorkloadResult) -> list[Any]:
+    q = workload.questionnaire
     employee = _text(row.get("工號"))
-    personal, work, pattern, overtime, overall = classify(q.personal, q.work, q.patterns, hours)
+    personal, work, pattern, overtime, overall = workload.levels
     return [
         employee, _text(row.get("身分證號")),
         *(_raw(row.get(key)) for key in BASIC_HEADERS[2:8]),
         *(_raw(row.get(key)) for key in QUESTIONS),
-        hours, q.personal, personal, q.work, work, q.patterns, pattern, overtime, overall,
+        workload.overtime.hours, q.personal, personal, q.work, work, q.patterns, pattern, overtime, overall,
         employee, _text(row.get("填寫時間")),
     ]
 
@@ -163,19 +194,6 @@ def style_workload(sheet: Worksheet) -> None:
                 overall.fill = fills[overall.value]
 
 
-def _row_ranges(numbers: list[int]) -> str:
-    """Compact consecutive source row numbers without hiding blank-row gaps."""
-    ranges = []
-    start = end = numbers[0]
-    for number in numbers[1:]:
-        if number != end + 1:
-            ranges.append(str(start) if start == end else f"{start}～{end}")
-            start = number
-        end = number
-    ranges.append(str(start) if start == end else f"{start}～{end}")
-    return "、".join(ranges)
-
-
 class OverloadAnalysis(BaseAnalysis):
     key = "overload"
     name = "過負荷"
@@ -194,16 +212,9 @@ class OverloadAnalysis(BaseAnalysis):
             raise AnalysisError("尚未匯入「過負荷原稿」，無法執行過負荷分析。")
         path = validate_excel_input(source, "過負荷原稿")
         folder = validate_output_directory(output_dir)
-        columns = SourceColumns(log)
-        headers, rows = read_active_sheet(
-            path, expected_headers=(*BASIC_HEADERS, *OVERTIME_HEADERS),
-            containing_headers=QUESTIONS, log=log, inspect_headers=columns.inspect, check_formulas=True,
-        )
+        columns, headers, rows = read_workload(path, log)
         warn_missing_headers((key for key in self.required_headers if key not in headers), log)
         summary = OverloadSummary(total=len(rows))
-        if not columns.overtime and not columns.uncertain:
-            log(f"INFO：原稿無月加班工時欄，依院內模板缺欄補 0 共 {summary.total} 筆，並非已確認零加班。")
-
         warnings = defaultdict(list)
         results = []
         for index, row in rows:
@@ -212,14 +223,15 @@ class OverloadAnalysis(BaseAnalysis):
                     reason = "公式無可用快取" if row[key] is UNCACHED_FORMULA else "資料空白"
                     warnings[f"{columns.locations[key]}欄「{key}」{reason}"].append(index)
                     summary.general_warnings += 1
-            q = score_questionnaire(row)
+            workload = analyze_workload_row(row, columns)
+            q = workload.questionnaire
             summary.questionnaires[q.status] += 1
             if q.status == "未填答":
                 warnings["問卷 19 題均未填答"].append(index)
             for question, reason in q.issues:
                 warnings[f"{columns.locations[question]}欄「{question}」{reason}"].append(index)
 
-            overtime = columns.read_hours(row)
+            overtime = workload.overtime
             summary.overtime[overtime.source] += 1
             if columns.overtime:
                 field_name = f"{columns.locations[columns.overtime]}欄「{columns.overtime}」"
@@ -227,13 +239,13 @@ class OverloadAnalysis(BaseAnalysis):
                     warnings[f"{field_name}{overtime.reason}，工時及相依結果留白"].append(index)
                 elif overtime.source == "空白補 0":
                     warnings[f"{field_name}空白補 0，實際加班可能較高"].append(index)
-            results.append(build_output_row(row, q, overtime.hours))
+            results.append(build_output_row(row, workload))
             if q.status != "已完成" or overtime.hours is None:
                 summary.incomplete += 1
             progress(len(results), summary.total)
 
         for message, numbers in warnings.items():
-            log(f"WARNING：第 {_row_ranges(numbers)} 列，{message}（{len(numbers)} 筆）。")
+            log(f"WARNING：第 {row_ranges(numbers)} 列，{message}（{len(numbers)} 筆）。")
         target = unique_output_path(folder, self.name)
         result = write_analysis_workbook(target, OUTPUT_HEADERS, results, style_sheet=style_workload)
         summary.log_to(log)

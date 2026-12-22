@@ -103,7 +103,7 @@ class MainWindow:
    )
    sections.extend("\n".join(summary.details) for summary in summaries if summary.details)
   if warnings:
-   sections.append("部分資料存在異常，無法計算的欄位已留白。請查看執行紀錄。")
+   sections.append("請查看執行紀錄中的資料警示及來源列號。")
   if errors:
    sections.append("以下分析無法完成：\n" + "\n".join(errors))
    messagebox.showerror("完成（含錯誤）", "\n\n".join(sections))
