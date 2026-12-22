@@ -6,6 +6,7 @@ from tkinter import filedialog,messagebox,ttk
 from analyses.base_analysis import AnalysisSummary
 from config.registry import registry
 from core.exceptions import AnalysisError
+from gui.help_window import HelpWindow, bulb_icon
 TEMPLATES=("總表","肌肉骨骼原稿","過負荷原稿","中高齡原稿")
 class MainWindow:
  def __init__(self,root:tk.Tk)->None:
@@ -16,9 +17,29 @@ class MainWindow:
   for i,name in enumerate(TEMPLATES):ttk.Label(files,text=name,width=16).grid(row=i,column=0,sticky="w");ttk.Label(files,textvariable=self.paths[name]).grid(row=i,column=1,sticky="w",padx=8);ttk.Button(files,text="選擇／重新選擇",command=lambda n=name:self._choose(n)).grid(row=i,column=2,padx=3);ttk.Button(files,text="清除",command=lambda n=name:self.paths[n].set("尚未選擇")).grid(row=i,column=3)
   files.columnconfigure(1,weight=1);checks=ttk.LabelFrame(outer,text="分析項目",padding=8);checks.pack(fill="x",pady=8)
   for i,a in enumerate(registry.all()):ttk.Checkbutton(checks,text=a.name,variable=self.selected[a.key]).grid(row=i//2,column=i%2,sticky="w",padx=8,pady=2)
+  self.help_window: HelpWindow | None = None
+  self.help_icon = bulb_icon(checks)
+  self.help_button = ttk.Button(checks, text="計算說明", command=self._show_help, takefocus=True)
+  if self.help_icon:
+   self.help_button.configure(image=self.help_icon, compound="left")
+  checks.columnconfigure(2, weight=1)
+  self.help_button.grid(row=0, column=3, sticky="ne", padx=8, pady=2)
+  self.help_button.bind("<Return>", self._show_help)
+  self.root.bind("<F1>", self._show_help)
+  # The grid knows its requested width only after Tk has measured the labels.
+  checks.bind("<Configure>", lambda _: self.root.minsize(max(720, checks.winfo_reqwidth() + 24), 620))
   out=ttk.LabelFrame(outer,text="輸出位置",padding=8);out.pack(fill="x");ttk.Entry(out,textvariable=self.output).pack(side="left",fill="x",expand=True);ttk.Button(out,text="選擇資料夾",command=self._choose_output).pack(side="left",padx=5);self.start=ttk.Button(out,text="開始分析",command=self._start);self.start.pack(side="left")
   status=ttk.Frame(outer);status.pack(fill="x",pady=8);ttk.Progressbar(status,variable=self.progress,maximum=100).pack(side="left",fill="x",expand=True);ttk.Label(status,textvariable=self.progress_text,width=6).pack(side="left")
   logf=ttk.LabelFrame(outer,text="執行紀錄",padding=5);logf.pack(fill="both",expand=True);self.log=tk.Text(logf,height=14,state="disabled",wrap="word");scroll=ttk.Scrollbar(logf,command=self.log.yview);self.log.configure(yscrollcommand=scroll.set);self.log.pack(side="left",fill="both",expand=True);scroll.pack(side="right",fill="y")
+ def _show_help(self, event=None):
+  if self.help_window is None or not self.help_window.winfo_exists():
+   keys = [k for k, v in self.selected.items() if v.get()]
+   self.help_window = HelpWindow(self.root, keys)
+  self.help_window.deiconify()
+  self.help_window.lift()
+  self.help_window.selector.focus_set()
+  return "break"
+
  def _choose(self,name:str)->None:
   p=filedialog.askopenfilename(filetypes=[("Excel 活頁簿","*.xlsx")]);
   if p:self.paths[name].set(p);self._log(f"INFO：已載入{name}：{Path(p).name}")
@@ -80,6 +101,7 @@ class MainWindow:
     "分析完成，已輸出 Excel。\n"
     f"總資料筆數：{total} 筆\n完整計算：{complete} 筆\n計算不完整：{total - complete} 筆"
    )
+   sections.extend("\n".join(summary.details) for summary in summaries if summary.details)
   if warnings:
    sections.append("部分資料存在異常，無法計算的欄位已留白。請查看執行紀錄。")
   if errors:
